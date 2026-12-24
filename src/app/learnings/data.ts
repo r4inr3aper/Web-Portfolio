@@ -562,6 +562,301 @@ Thanks for reading, see you in the next blog <3`,
     category: "AI / ML",
     slug: "i-tried-to-map-the-rag-iceberg",
   },
+  {
+    id: 3,
+    title: "How OpenAI Skydive Works: Computer Use at the Speed of Thought",
+    excerpt:
+      "OpenAI's Skydive lets ChatGPT see your screen and act on it in real time while you talk. This post breaks down why the old screenshot loop was slow, what OpenAI rebuilt to make it real-time, how to read its speed numbers with Amdahl's law, and what's documented versus inferred.",
+    content: `# How OpenAI Skydive Works: Computer Use at the Speed of Thought
+
+> NOTE: OpenAI hasn't published Skydive's internals. Everything here is marked as either ==documented== (from OpenAI's launch page or named reporting) or ==my inference== (an engineer's best reading of how you'd build it). If you just want the facts, skip to ==The Numbers==.
+
+For the last couple of years, watching an AI use a computer felt like watching someone screen-share over a bad connection. Screenshot. Pause. Think. Click. Pause. Screenshot again.
+
+Skydive is OpenAI's attempt to kill that pause. It launched on December 14, 2026 as part of the ChatGPT desktop app: you talk (or type), and it sees your screen, clicks, types and moves between apps in real time while you keep talking to it.
+
+OpenAI's headline claim is that it's ==more than 10× faster== than ChatGPT's existing computer use. The interesting part isn't the number. It's *why* the old approach was slow and what OpenAI rebuilt to make it fast.
+
+Here's how it actually works.
+
+## What Skydive Actually Is
+
+**Documented** (OpenAI's launch page and reporting from TechCrunch and SiliconANGLE):
+
+- A new interface in the ChatGPT desktop app, on macOS first and on Windows since an update dated December 18, 2026
+- You speak or type, and can switch between the two in the same session
+- It sees the screen, clicks, types and browses across apps
+- It can draw on top of your screen: circling where to click, adding notes
+- You can interrupt, redirect or take over at any time
+- It can start on the first step ==while you're still describing the task==
+- It was built by OpenAI's frontier interfaces team, led by Ari Weinstein
+
+So it's not a new chatbot. It's a ==new control loop== between a model and your computer.
+
+## Why the Old Loop Was Slow
+
+Classic computer use (OpenAI's earlier version included) works in turns:
+
+\`\`\`flow
+Take screenshot → Upload → Model reads + reasons → Send action → Execute → Wait for UI → Repeat
+\`\`\`
+
+Every single click pays for the ==entire round trip==. Nothing overlaps. The model can't see anything between screenshots, so it acts, then waits, then looks again.
+
+Here's a toy model of why that hurts. The per-step numbers are made up, but the shape of the problem is real:
+
+\`\`\`python
+# Toy model: why a turn-based computer-use loop is slow.
+# Every number below is made up for illustration, not measured from OpenAI.
+
+STEPS = 40  # clicks, keystrokes and scrolls in a typical task
+
+turn_based = {          # seconds per step, paid in sequence every time
+    "capture + upload screenshot": 0.4,
+    "model reads image + reasons": 3.0,
+    "send action back + execute": 0.3,
+    "wait for the UI to settle": 0.8,
+}
+
+def total(loop):
+    per_step = sum(loop.values())
+    return per_step, per_step * STEPS
+
+per_step, task = total(turn_based)
+print(f"turn-based: {per_step:.1f} s/step -> {task / 60:.1f} min per task")
+
+# Amdahl's law: if only part of the task gets faster, the rest caps the win.
+def overall_speedup(fraction_sped_up, factor):
+    return 1 / ((1 - fraction_sped_up) + fraction_sped_up / factor)
+
+def implied_fraction(observed, factor):
+    """Solve Amdahl backwards: what share of time must the factor apply to?"""
+    return (1 - 1 / observed) / (1 - 1 / factor)
+
+observed = 11 / 2   # OpenAI: OSWorld 2.1 tasks went from ~11 min to ~2 min
+for factor in (17, 26):
+    f = implied_fraction(observed, factor)
+    print(f"{factor}x faster responses -> {f:.0%} of old task time was the model loop")
+
+print(f"check: {overall_speedup(0.87, 17):.1f}x overall")
+\`\`\`
+
+**Output:**
+
+\`\`\`
+turn-based: 4.5 s/step -> 3.0 min per task
+17x faster responses -> 87% of old task time was the model loop
+26x faster responses -> 85% of old task time was the model loop
+check: 5.5x overall
+\`\`\`
+
+**Key insight:** in a turn-based loop, latency ==multiplies by the number of steps==. A task with 40 actions pays the round trip 40 times. Shave one second off the loop and you save 40 seconds.
+
+## Reading OpenAI's Numbers Like an Engineer
+
+OpenAI gives two different kinds of speedup, and they measure different things:
+
+- **Response time:** how quickly the model sees new information and clicks. ==17× faster== on the Default tier and ==26× faster== on the Fastest tier, against existing computer use running GPT-6.1 Terra on its Fast tier
+- **Task time:** on the OSWorld 2.1 benchmark, tasks went from ==about 11 minutes to about 2 minutes==, with similar accuracy. That's roughly 5.5×
+
+Why isn't a 17× faster loop a 17× faster task? ==Amdahl's law==. Only part of the task got faster. The apps themselves didn't. OpenAI says so directly: Skydive is still limited by how fast apps and websites load, and some apps limit how fast they can be operated.
+
+Running Amdahl backwards (the second half of the code above) says that for a 17–26× faster loop to produce a 5.5× faster task, ==roughly 85–87% of the old task time must have been the model's own loop==. The remaining ~13–15% is everything Skydive can't speed up.
+
+> NOTE: That split is my inference, not an OpenAI figure. OpenAI doesn't say which tier the OSWorld runs used, so I show both. The takeaway still holds: in the old system, ==the model loop was the bottleneck==, not the apps.
+
+One more sanity check. Hanson Wang, on OpenAI's research team, told TechCrunch that the fastest mode can click ==300 times per minute==. That's 5 clicks a second, or ==one action every 200 ms==. That's in the range of a fast human, and a long way from 4–5 seconds per step.
+
+## Change #1: Video Instead of Screenshots
+
+**Documented:** instead of the screenshot loop, Skydive sends ==a live video feed of the entire desktop==, so the model can see the screen continuously, including while actions are happening.
+
+**My inference:** this changes the loop from *request a frame, then think* to *frames are always arriving*. Three things fall out of that:
+
+- No "capture + upload" step sitting in front of every action
+- The model can see the result of a click as it lands, instead of waiting for the next screenshot to find out
+- Consecutive desktop frames are mostly identical, which is exactly what video encoding is built to exploit
+
+OpenAI doesn't publish a frame rate, a resolution or a latency in milliseconds, so I won't make one up.
+
+## Change #2: Voice as Audio Tokens
+
+**Documented:** your voice goes ==straight into the model as a stream of audio tokens==.
+
+**My inference:** the usual voice pipeline is a chain:
+
+\`\`\`flow
+Mic → Speech-to-text → Wait for you to stop talking → Text to model → Model starts
+\`\`\`
+
+Every arrow is latency, and "wait for you to stop talking" is the worst one. Feeding audio tokens straight to the model deletes the transcription stage and lets the model listen *while* it watches the screen. That's what makes the documented behavior possible: starting the first step before you've finished the sentence.
+
+## Change #3: Rebuild Everything in the Path
+
+**Documented:** OpenAI says it optimized its ==inference stack== to stream real-time audio and images to the model as fast as possible, and rebuilt ==the software that connects the model to your computer== with an emphasis on speed and real-time control.
+
+Ryan Hileman, on Skydive's product and engineering team, put it simply to TechCrunch:
+
+> "The model, the network, and the client all have to perform at incredible speeds."
+
+That's the real lesson. Latency is ==end-to-end==. A fast model behind a slow network, or a fast network driving a slow client, still feels slow. You only get real time if every hop is fast.
+
+> NOTE: Reports differ on the model. SiliconANGLE says Skydive runs on GPT-6.1 Terra, TechCrunch names a model called Astra, and OpenAI's own page compares against Terra without naming what Skydive runs on. I'd treat the model name as unconfirmed.
+
+## Change #4: The Human Always Wins
+
+A real-time agent that clicks five times a second is great until it's clicking the wrong thing. So the control design matters as much as the speed.
+
+**Documented:**
+- User input ==takes priority== over Skydive's actions. Moving your mouse takes control back
+- You can stop it with the on-screen button, by pressing Escape twice or with the same shortcut that started it
+- Before some actions, like sending a message or permanently deleting files, it ==pauses for a few seconds== so you can review
+- You can slow the cursor down to follow along, or speed it up
+
+In systems terms this is ==preemption==. The human is a higher-priority interrupt than the agent, and the agent has to check for that interrupt constantly, not once per task.
+
+Here's the pattern as code. This is an illustration of the behavior OpenAI describes, not OpenAI's code:
+
+\`\`\`typescript
+// Illustrative only: how a real-time agent loop can give the human priority.
+// This is not OpenAI's code. It shows the pattern the product describes.
+
+type Action = { kind: "click" | "type" | "scroll"; risky: boolean; describe: string };
+
+interface Senses {
+  latestFrame(): Uint8Array;          // newest screen frame, never a stale one
+  userIsActive(): boolean;            // mouse moved or keys pressed by the human
+  stopRequested(): boolean;           // stop button, Esc twice, or the shortcut
+}
+
+interface Agent {
+  nextAction(frame: Uint8Array): Promise<Action | null>;
+  safetyCheck(action: Action): Promise<boolean>;   // runs before anything executes
+  confirm(action: Action, ms: number): Promise<boolean>;
+  execute(action: Action): Promise<void>;
+}
+
+async function runSession(senses: Senses, agent: Agent): Promise<string> {
+  while (true) {
+    if (senses.stopRequested()) return "stopped by user";
+    if (senses.userIsActive()) return "user took control";   // human input always wins
+
+    const action = await agent.nextAction(senses.latestFrame());
+    if (action === null) return "task done";
+
+    if (!(await agent.safetyCheck(action))) return \`blocked: \${action.describe}\`;
+    if (action.risky && !(await agent.confirm(action, 3000))) continue;  // pause, let the human veto
+
+    if (senses.userIsActive() || senses.stopRequested()) continue;      // re-check right before acting
+    await agent.execute(action);
+  }
+}
+
+export { runSession };
+\`\`\`
+
+**What matters in this loop:**
+- The human check runs ==before every action==, not once per task
+- The safety check runs ==before execution==, not after
+- Risky actions get a ==veto window== instead of a blocking dialog
+- It re-checks for the human ==right before acting==, because a lot can change in the time the model takes to decide
+
+## Change #5: Safety That Keeps Up
+
+Prompt-by-prompt safety review doesn't work when the agent acts several times a second. There's no "prompt" boundary to check at.
+
+**Documented:** OpenAI says its safeguards ==check what Skydive is about to say or do in real time==, and can block a response or stop an action before it happens.
+
+**Reported by TechCrunch:** the safety system is two-stage. A ==probe reads the model's internal activations== and flags possible misbehavior, and flagged cases get follow-up review from ==a second reasoning system==. The probe was made larger than usual and still runs in real time.
+
+**My inference:** this is a classic ==cascade==, the same pattern as spam filters or fraud detection:
+
+\`\`\`flow
+Every action → Fast probe on activations → Flagged? → Slower reasoning review → Allow or block
+\`\`\`
+
+The cheap check runs on everything and has to fit inside the latency budget. The expensive check only runs on the small slice the cheap one flags. That's how you get strong safety without paying the slow path on every click.
+
+## Privacy
+
+**Documented:**
+- OpenAI says it ==doesn't save images or video of your screen or audio from your microphone== during Skydive use, for any reason
+- If safety checks flag something, it may keep a transcript of what was said, a text summary of the screen and a log of Skydive's actions
+
+## The Numbers
+
+Everything in this table is from OpenAI's launch page unless marked otherwise:
+
+| Metric | Value |
+|---|---|
+| Headline speedup vs. existing computer use | More than 10× |
+| Response time, Default tier | 17× faster |
+| Response time, Fastest tier | 26× faster |
+| OSWorld 2.1 time per task | ~11 min → ~2 min, similar accuracy |
+| Median human time on those tasks | 1.6 hours |
+| Fastest-mode click rate (TechCrunch) | 300 clicks per minute |
+
+And usage, which counts against existing ChatGPT and Codex limits. These are OpenAI's estimates if you spent your whole weekly allowance on Skydive:
+
+| Plan | Skydive time per week |
+|---|---|
+| Pro 100 | ~5 hours |
+| Pro 200 | ~10 hours |
+| Pro 500, Default | ~25 hours |
+| Pro 500, Fastest | ~2.7 hours |
+| Business Premium | ~5 hours |
+
+**My inference:** compare the two Pro 500 rows. The Fastest tier burns the same allowance about ==9× faster== (25 / 2.7 ≈ 9.3) for a 26× vs. 17× response time. Ari Weinstein told TechCrunch Skydive is "a bit compute-intensive to run", and those two rows show what that means: the last bit of speed is the most expensive.
+
+At launch it's rolling out to Pro users outside the EEA, the UK and Switzerland, and to Business Premium users worldwide.
+
+## What We Don't Know
+
+Being honest about the gaps:
+
+- **Frame rate and resolution** of the video feed: not published
+- **Absolute latency** in milliseconds: not published, only relative speedups
+- **The exact model:** reports disagree
+- **How the probe is built:** only described at a high level
+- **API access** for developers: not mentioned
+
+Anything you read that states these confidently is a guess.
+
+## The Big Insight
+
+What surprised me most is that ==accuracy barely changed==. On OSWorld 2.1, Skydive is about as accurate as the old system. It just got there five times faster.
+
+That tells you where the bottleneck was. Computer use didn't mainly need a smarter model. It needed a ==different architecture==:
+
+| Old approach | Skydive |
+|---|---|
+| Screenshots on request | Continuous video feed |
+| Speech-to-text, then text | Audio tokens straight to the model |
+| One full round trip per action | Streaming loop, actions while you talk |
+| Safety checked per prompt | Real-time safety cascade |
+| Agent drives, human watches | Human input always preempts the agent |
+
+Once the loop is fast enough, the interaction model changes. You stop delegating a task and waiting. You ==talk to your computer while it works==.
+
+## Conclusion
+
+Skydive isn't magic. It's what you get when you treat latency as the main feature: stream the screen instead of polling it, feed voice in directly, rebuild every hop between the model and the machine, and design safety and control to run at the same speed.
+
+The lesson travels well beyond AI agents: ==if a loop runs many times, its latency is your product==.
+
+If you want to dive deeper:
+- [Meet Skydive](https://openai.com/index/meet-skydive/): OpenAI's launch page, with the numbers and safety details
+- [TechCrunch's launch coverage](https://techcrunch.com/2026/12/14/openais-skydive-offers-high-speed-voice-controlled-computer-use/): the team quotes and the two-stage safety system
+- [SiliconANGLE's launch coverage](https://siliconangle.com/2026/12/14/openai-launches-skydive-a-faster-real-time-way-for-chatgpt-to-operate-a-mac/): availability and how it differs from screenshot-based computer use
+
+> NOTE: Questions or thoughts? Hit me up on [X](https://x.com/bedantaxdev) or [GitHub](https://github.com/r4inr3aper). Always down to nerd out about AI systems and how they actually work under the hood.
+
+Thanks for reading, see you in the next blog <3`,
+    date: "2026-12-24",
+    readTime: "10 min read",
+    category: "AI / ML",
+    slug: "how-openai-skydive-works",
+  },
 ];
 
 export function getLearningPostBySlug(slug: string): LearningPost | undefined {
